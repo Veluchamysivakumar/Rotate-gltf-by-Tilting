@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rotate glTF by Device Tilt — (CDN fallback + permission)</title>
+  <style>
+    html,body { height:100%; margin:0; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial; }
+    #container { width:100%; height:100vh; position:relative; overflow:hidden; }
+    canvas { width:100%; height:100%; display:block; }
+    .ui { position:absolute; left:12px; top:12px; z-index:10; background:rgba(255,255,255,0.96); padding:10px; border-radius:10px; box-shadow:0 8px 20px rgba(0,0,0,0.12); }
+    .hint { font-size:13px; color:#222; }
+    .status { margin-top:8px; font-size:12px; color:#444; max-width:320px; }
+    .controls { display:flex; gap:8px; margin-top:8px; }
+    button,input[type=file] { padding:6px 8px; border-radius:6px; border:1px solid #ddd; background:#fff; cursor:pointer; }
+  </style>
+
+  <!-- Import map resolves the bare `three` specifier used by examples modules -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.158.0/build/three.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="container">
+    <div class="ui">
+      <div class="hint">Tilt your phone to rotate the model. Pinch/scroll to zoom. If you're on iOS, tap "Enable motion" first.</div>
+
+      <div class="controls">
+        <button id="loadDefault">Load default model</button>
+        <button id="tryAlternate">Try alternate CDN</button>
+        <button id="spawnCube">Spawn test cube</button>
+        <button id="enableMotion">Enable motion</button>
+      </div>
+
+      <input id="file" type="file" accept=".glb,.gltf" />
+      <div id="status" class="status">Ready.</div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'https://unpkg.com/three@0.158.0/examples/jsm/loaders/GLTFLoader.js';
+
+    const container = document.getElementById('container');
+    const statusEl = document.getElementById('status');
+    function setStatus(msg) { statusEl.textContent = msg; console.log(msg); }
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xf3f3f3);
+
+    const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.1, 1000);
+    camera.position.set(0, 1.2, 3);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio || 1);
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    container.appendChild(renderer.domElement);
+
+    // lights
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.8);
+    hemi.position.set(0, 2, 0);
+    scene.add(hemi);
+
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(3, 10, 10);
+    scene.add(dir);
+
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(20, 20),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0, roughness: 0.95 })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -0.001;
+    scene.add(ground);
+
+    const loader = new GLTFLoader();
+    let model = null;
+    const modelHolder = new THREE.Object3D();
+    scene.add(modelHolder);
+
+    function clearModel() {
+      if (!model) return;
+      modelHolder.remove(model);
+      model.traverse((c) => {
+        if (c.geometry) c.geometry.dispose();
+        if (c.material) {
+          if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
+          else c.material.dispose();
+        }
+      });
+      model = null;
+    }
+
+    function centerAndScaleModel(obj, idealSize = 1.6) {
+      const box = new THREE.Box3().setFromObject(obj);
+      const size = new THREE.Vector3(); box.getSize(size);
+      const maxDim = Math.max(size.x, size.y, size.z);
+      if (maxDim > 0) {
+        const scale = idealSize / maxDim;
+        obj.scale.setScalar(scale);
+      }
+      box.setFromObject(obj);
+      const center = new THREE.Vector3(); box.getCenter(center);
+      obj.position.copy(center.negate());
+    }
+
+    // robust loader that tries URLs sequentially and falls back to a test cube if all fail
+    async function tryLoadModel(urls) {
+      clearModel();
+      setStatus('Attempting to load model...');
+
+      for (let i = 0; i < urls.length; i++) {
+        const url = urls[i];
+        setStatus(`Trying: ${url}`);
+        try {
+          await new Promise((resolve, reject) => {
+            loader.load(url, (gltf) => {
+              model = gltf.scene || gltf.scenes[0];
+              centerAndScaleModel(model);
+              modelHolder.add(model);
+              setStatus('Model loaded from: ' + url);
+              resolve();
+            }, undefined, (err) => {
+              // err might be an ErrorEvent or an object depending on environment
+              let msg = 'Load error';
+              try { msg = err && (err.message || (err.target && err.target.statusText) || JSON.stringify(err)); } catch (e) {}
+              console.warn('Loader error for', url, err);
+              reject(new Error(msg || 'load failed'));
+            });
+          });
+          // if we reach here, model loaded successfully
+          return true;
+        } catch (err) {
+          console.warn('Failed to load', url, err);
+          setStatus(`Failed to load: ${url} — ${err.message || err}`);
+          // try next URL
+        }
+      }
+
+      // if we get here, all URLs failed — spawn a cube so user still sees something
+      setStatus('All model URLs failed. Spawning test cube as fallback.');
+      spawnCube();
+      return false;
+    }
+
+    // Model URLs: prefer CDN (jsdelivr), then alternate (rawcdn.githack)
+    const MODEL_URLS_PRIMARY = [
+      'https://cdn.jsdelivr.net/gh/KhronosGroup/glTF-Sample-Models@master/2.0/DamagedHelmet/glTF-Binary/DamagedHelmet.glb',
+      // smaller test model option (uncomment if you prefer a lighter model)
+      // 'https://cdn.jsdelivr.net/gh/KhronosGroup/glTF-Sample-Models@master/2.0/Box/glTF-Binary/Box.glb'
+    ];
+
+    const MODEL_URLS_ALTERNATE = [
+      'https://rawcdn.githack.com/KhronosGroup/glTF-Sample-Models/master/2.0/DamagedHelmet/glTF-Binary/DamagedHelmet.glb'
+    ];
+
+    function spawnCube() {
+      clearModel();
+      const geom = new THREE.BoxGeometry(1, 1, 1);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x4488ff, metalness: 0.2, roughness: 0.6 });
+      model = new THREE.Mesh(geom, mat);
+      centerAndScaleModel(model);
+      modelHolder.add(model);
+      setStatus('Test cube spawned.');
+    }
+
+    // File input to load local glb/gltf
+    const fileEl = document.getElementById('file');
+    fileEl.addEventListener('change', (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      const url = URL.createObjectURL(f);
+      tryLoadModel([url]).then(() => {
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      });
+    });
+
+    document.getElementById('spawnCube').addEventListener('click', spawnCube);
+    document.getElementById('loadDefault').addEventListener('click', () => tryLoadModel(MODEL_URLS_PRIMARY));
+    document.getElementById('tryAlternate').addEventListener('click', () => tryLoadModel(MODEL_URLS_ALTERNATE));
+
+    // automatically try primary URLs once on start
+    tryLoadModel(MODEL_URLS_PRIMARY);
+
+    // Device orientation handling (tilt -> rotation)
+    const target = new THREE.Vector2(0, 0);
+    const current = new THREE.Vector2(0, 0);
+
+    function handleDeviceOrientation(e) {
+      // e.beta  : -180..180 (front/back tilt)
+      // e.gamma : -90..90 (left/right tilt)
+      if (e.beta == null || e.gamma == null) return;
+
+      // Map beta (front/back) to small X tilt, gamma (left/right) to Y rotation
+      // Normalise ranges to 0..1
+      const xNorm = (e.beta + 180) / 360; // 0..1
+      const yNorm = (e.gamma + 90) / 180;  // 0..1
+
+      // Adjust sensitivity multipliers if needed
+      target.x = (xNorm - 0.5) * Math.PI * 0.25; // tilt forward/back
+      target.y = (yNorm - 0.5) * Math.PI * 0.9;  // rotate left/right more
+    }
+
+    // Desktop fallback (mouse move) so you can test on laptop
+    function handlePointerMove(e) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const x = (e.clientX - rect.left) / rect.width;
+      const y = (e.clientY - rect.top) / rect.height;
+      target.y = (x - 0.5) * Math.PI * 0.7;
+      target.x = (y - 0.5) * Math.PI * 0.18;
+    }
+
+    // Attach pointer fallback
+    renderer.domElement.addEventListener('pointermove', handlePointerMove);
+
+    // Motion permission handler for iOS / Safari
+    async function enableMotion() {
+      if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+        try {
+          const result = await DeviceMotionEvent.requestPermission();
+          if (result === 'granted') {
+            window.addEventListener('deviceorientation', handleDeviceOrientation);
+            setStatus('Motion permission granted. Tilt your device.');
+          } else {
+            setStatus('Motion permission denied. Please allow access.');
+          }
+        } catch (err) {
+          setStatus('Motion permission request failed: ' + (err && err.message ? err.message : err));
+        }
+      } else if (typeof DeviceOrientationEvent !== 'undefined') {
+        // non-iOS browsers typically don't require explicit permission
+        window.addEventListener('deviceorientation', handleDeviceOrientation);
+        setStatus('Device orientation listener attached. Tilt your device.');
+      } else {
+        setStatus('Device orientation not supported on this device/browser. Use mouse to test.');
+      }
+    }
+
+    document.getElementById('enableMotion').addEventListener('click', enableMotion);
+
+    // allow wheel to zoom
+    renderer.domElement.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      camera.position.z = Math.max(0.8, Math.min(10, camera.position.z + e.deltaY * 0.003));
+    }, { passive: false });
+
+    // animation
+    function animate() {
+      requestAnimationFrame(animate);
+      const lerp = 0.08;
+      current.x += (target.x - current.x) * lerp;
+      current.y += (target.y - current.y) * lerp;
+      modelHolder.rotation.x = current.x;
+      modelHolder.rotation.y = current.y;
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    // resize
+    window.addEventListener('resize', () => {
+      camera.aspect = container.clientWidth / container.clientHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    });
+
+  </script>
+</body>
+</html>
